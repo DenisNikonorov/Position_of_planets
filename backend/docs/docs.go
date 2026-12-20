@@ -17,7 +17,7 @@ const docTemplate = `{
     "paths": {
         "/planets": {
             "get": {
-                "description": "Опубликованные планеты с фильтрами. Работает и без токена: у гостя liked и is_owner равны 0.",
+                "description": "Опубликованные планеты с фильтрами и пагинацией. limit ограничен сверху значением 100. Работает и без токена: у гостя liked и is_owner равны 0.",
                 "produces": [
                     "application/json"
                 ],
@@ -37,16 +37,25 @@ const docTemplate = `{
                         "description": "Максимальное расстояние от Солнца",
                         "name": "maxDist",
                         "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Номер страницы (с 1)",
+                        "name": "page",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Размер страницы (1..100, по умолчанию 12)",
+                        "name": "limit",
+                        "in": "query"
                     }
                 ],
                 "responses": {
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "type": "array",
-                            "items": {
-                                "$ref": "#/definitions/ds.PlanetSerializer"
-                            }
+                            "$ref": "#/definitions/ds.PlanetsPage"
                         }
                     },
                     "500": {
@@ -174,7 +183,7 @@ const docTemplate = `{
         },
         "/planets/feed": {
             "get": {
-                "description": "Одна планета из ленты. Без id — первая; с id и next=true — следующая после id (по кругу).",
+                "description": "Одна планета из Redis-ленты. Для гостя сессия выдаётся в ответе и передаётся обратно в query; для авторизованного лента привязана к пользователю. next=true листает вперёд, position задаёт порядковый номер 1..100, после 100-й карточки набор пересоздаётся. id открывает конкретную планету (deep-link с плитки).",
                 "produces": [
                     "application/json"
                 ],
@@ -184,14 +193,26 @@ const docTemplate = `{
                 "summary": "Лента планет",
                 "parameters": [
                     {
+                        "type": "string",
+                        "description": "UUID сессии гостя из предыдущего ответа",
+                        "name": "session",
+                        "in": "query"
+                    },
+                    {
                         "type": "integer",
-                        "description": "Идентификатор текущей планеты",
+                        "description": "Порядковый номер карточки (1..100)",
+                        "name": "position",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Открыть конкретную планету по id",
                         "name": "id",
                         "in": "query"
                     },
                     {
                         "type": "boolean",
-                        "description": "Взять следующую после id",
+                        "description": "Следующая карточка; после 100-й формируется новый набор",
                         "name": "next",
                         "in": "query"
                     }
@@ -200,7 +221,7 @@ const docTemplate = `{
                     "200": {
                         "description": "OK",
                         "schema": {
-                            "$ref": "#/definitions/ds.PlanetSerializer"
+                            "$ref": "#/definitions/ds.FeedResponse"
                         }
                     },
                     "400": {
@@ -211,6 +232,12 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "type": "string"
+                        }
+                    },
+                    "500": {
+                        "description": "Internal Server Error",
                         "schema": {
                             "type": "string"
                         }
@@ -569,6 +596,26 @@ const docTemplate = `{
         }
     },
     "definitions": {
+        "ds.FeedResponse": {
+            "type": "object",
+            "properties": {
+                "cycle": {
+                    "type": "integer"
+                },
+                "planet": {
+                    "$ref": "#/definitions/ds.PlanetSerializer"
+                },
+                "position": {
+                    "type": "integer"
+                },
+                "session": {
+                    "type": "string"
+                },
+                "total": {
+                    "type": "integer"
+                }
+            }
+        },
         "ds.LikeRequest": {
             "type": "object",
             "required": [
@@ -640,6 +687,26 @@ const docTemplate = `{
                 },
                 "url_video": {
                     "type": "string"
+                }
+            }
+        },
+        "ds.PlanetsPage": {
+            "type": "object",
+            "properties": {
+                "data": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/ds.PlanetSerializer"
+                    }
+                },
+                "limit": {
+                    "type": "integer"
+                },
+                "page": {
+                    "type": "integer"
+                },
+                "total": {
+                    "type": "integer"
                 }
             }
         },

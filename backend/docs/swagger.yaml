@@ -1,5 +1,18 @@
 basePath: /api
 definitions:
+  ds.FeedResponse:
+    properties:
+      cycle:
+        type: integer
+      planet:
+        $ref: '#/definitions/ds.PlanetSerializer'
+      position:
+        type: integer
+      session:
+        type: string
+      total:
+        type: integer
+    type: object
   ds.LikeRequest:
     properties:
       like:
@@ -48,6 +61,19 @@ definitions:
         type: string
       url_video:
         type: string
+    type: object
+  ds.PlanetsPage:
+    properties:
+      data:
+        items:
+          $ref: '#/definitions/ds.PlanetSerializer'
+        type: array
+      limit:
+        type: integer
+      page:
+        type: integer
+      total:
+        type: integer
     type: object
   ds.PublishPlanetRequest:
     properties:
@@ -103,8 +129,9 @@ info:
 paths:
   /planets:
     get:
-      description: 'Опубликованные планеты с фильтрами. Работает и без токена: у гостя
-        liked и is_owner равны 0.'
+      description: 'Опубликованные планеты с фильтрами и пагинацией. limit ограничен
+        сверху значением 100. Работает и без токена: у гостя liked и is_owner равны
+        0.'
       parameters:
       - description: Поиск по названию (ILIKE)
         in: query
@@ -114,15 +141,21 @@ paths:
         in: query
         name: maxDist
         type: number
+      - description: Номер страницы (с 1)
+        in: query
+        name: page
+        type: integer
+      - description: Размер страницы (1..100, по умолчанию 12)
+        in: query
+        name: limit
+        type: integer
       produces:
       - application/json
       responses:
         "200":
           description: OK
           schema:
-            items:
-              $ref: '#/definitions/ds.PlanetSerializer'
-            type: array
+            $ref: '#/definitions/ds.PlanetsPage'
         "500":
           description: Internal Server Error
           schema:
@@ -343,14 +376,25 @@ paths:
       - planets
   /planets/feed:
     get:
-      description: Одна планета из ленты. Без id — первая; с id и next=true — следующая
-        после id (по кругу).
+      description: Одна планета из Redis-ленты. Для гостя сессия выдаётся в ответе
+        и передаётся обратно в query; для авторизованного лента привязана к пользователю.
+        next=true листает вперёд, position задаёт порядковый номер 1..100, после 100-й
+        карточки набор пересоздаётся. id открывает конкретную планету (deep-link с
+        плитки).
       parameters:
-      - description: Идентификатор текущей планеты
+      - description: UUID сессии гостя из предыдущего ответа
+        in: query
+        name: session
+        type: string
+      - description: Порядковый номер карточки (1..100)
+        in: query
+        name: position
+        type: integer
+      - description: Открыть конкретную планету по id
         in: query
         name: id
         type: integer
-      - description: Взять следующую после id
+      - description: Следующая карточка; после 100-й формируется новый набор
         in: query
         name: next
         type: boolean
@@ -360,13 +404,17 @@ paths:
         "200":
           description: OK
           schema:
-            $ref: '#/definitions/ds.PlanetSerializer'
+            $ref: '#/definitions/ds.FeedResponse'
         "400":
           description: Bad Request
           schema:
             type: string
         "404":
           description: Not Found
+          schema:
+            type: string
+        "500":
+          description: Internal Server Error
           schema:
             type: string
       summary: Лента планет

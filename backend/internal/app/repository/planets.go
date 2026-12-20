@@ -253,58 +253,69 @@ func boolToInt(v bool) int {
 	return 0
 }
 
-// GetPlanets — список опубликованных планет с фильтрацией на бэкенде.
+// GetPlanets — список опубликованных планет с фильтрацией и пагинацией.
 // Фильтры: search по имени (ILIKE), maxDist по расстоянию от Солнца.
-// Удалённые записи клиенту не передаются.
-func (r *Repository) GetPlanets(search string, maxDist *float64, userID uint) ([]ds.PlanetSerializer, error) {
+// Удалённые записи клиенту не передаются. Возвращает страницу и общее
+// количество записей под фильтром, чтобы фронтенд посчитал число страниц.
+func (r *Repository) GetPlanets(search string, maxDist *float64, userID uint, limit, offset int) ([]ds.PlanetSerializer, int64, error) {
+	buildQuery := func() *gorm.DB {
+		query := r.db.Model(&ds.Planet{}).Where("status = ?", ds.PlanetStatusPublished)
+		if search != "" {
+			query = query.Where("name ILIKE ?", "%"+search+"%")
+		}
+		if maxDist != nil {
+			query = query.Where("distance_from_sun <= ?", *maxDist)
+		}
+		return query
+	}
+
+	var total int64
+	if err := buildQuery().Count(&total).Error; err != nil {
+		return nil, 0, fmt.Errorf("подсчёт списка планет: %w", err)
+	}
+
 	var planets []ds.Planet
-
-	query := r.db.Model(&ds.Planet{}).Where("status = ?", ds.PlanetStatusPublished)
-	if search != "" {
-		query = query.Where("name ILIKE ?", "%"+search+"%")
-	}
+	pageQuery := buildQuery()
 	if maxDist != nil {
-		query = query.Where("distance_from_sun <= ?", *maxDist)
+		pageQuery = pageQuery.Order("distance_from_sun").Order("id")
+	} else {
+		pageQuery = pageQuery.Order("id")
+	}
+	if err := pageQuery.Limit(limit).Offset(offset).Find(&planets).Error; err != nil {
+		return nil, 0, fmt.Errorf("чтение списка планет: %w", err)
 	}
 
-	if err := query.Order("id").Find(&planets).Error; err != nil {
-		return nil, fmt.Errorf("чтение списка планет: %w", err)
-	}
-	return r.serialize(planets, userID), nil
+	return r.serialize(planets, userID), total, nil
 }
 
-// GetFeed — лента опубликованных планет, листание по кругу.
-// Без id возвращает первую. С id и next=true — следующую после id
-// с переходом на первую, если id был последним.
-func (r *Repository) GetFeed(id *uint, next bool, userID uint) (*ds.PlanetSerializer, error) {
-	var planets []ds.Planet
-	if err := r.db.Where("status = ?", ds.PlanetStatusPublished).Order("id").Find(&planets).Error; err != nil {
-		return nil, fmt.Errorf("чтение ленты: %w", err)
-	}
-	if len(planets) == 0 {
-		return nil, ErrNotFound
+// RandomPublishedPlanetIDs выбирает до limit случайных опубликованных планет.
+// Используется при формировании ленты в Redis: ID уникальны за счёт первичного
+// ключа, поэтому набор получается без повторов.
+func (r *Repository) RandomPublishedPlanetIDs(limit int) ([]uint, error) {
+	if limit <= 0 {
+		return nil, nil
 	}
 
-	index := 0
-	if id != nil {
-		found := -1
-		for i, p := range planets {
-			if p.ID == *id {
-				found = i
-				break
-			}
-		}
-		if found == -1 {
-			return nil, ErrNotFound
-		}
-		if next {
-			index = (found + 1) % len(planets)
-		} else {
-			index = found
-		}
+	var ids []uint
+	err := r.db.Model(&ds.Planet{}).
+		Where("status = ?", ds.PlanetStatusPublished).
+		Order("random()").
+		Limit(limit).
+		Pluck("id", &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("выборка случайных планет: %w", err)
+	}
+	return ids, nil
+}
+
+// GetPublishedPlanet возвращает опубликованную планету по id в формате клиента.
+func (r *Repository) GetPublishedPlanet(id uint, userID uint) (*ds.PlanetSerializer, error) {
+	planet, err := r.findPublishedPlanet(id)
+	if err != nil {
+		return nil, err
 	}
 
-	serialized := r.serialize(planets[index:index+1], userID)
+	serialized := r.serialize([]ds.Planet{*planet}, userID)
 	return &serialized[0], nil
 }
 

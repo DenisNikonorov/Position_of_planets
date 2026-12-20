@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"errors"
 	"mime/multipart"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"planets/internal/app/repository"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	swaggerFiles "github.com/swaggo/files"
 	ginSwagger "github.com/swaggo/gin-swagger"
 )
@@ -79,17 +81,38 @@ func planetID(ctx *gin.Context) (uint, bool) {
 	return uint(id), true
 }
 
-// GetAllPlanets — GET /api/planets?search=&maxDist=
-// Список опубликованных планет с фильтрацией на бэкенде.
+const (
+	defaultPageSize = 12
+	maxPageSize     = 100
+)
+
+// positiveQueryInt читает целочисленный query-параметр. Пустое значение,
+// нечисловая строка и числа меньше 1 заменяются значением по умолчанию.
+func positiveQueryInt(ctx *gin.Context, key string, fallback int) int {
+	raw := ctx.Query(key)
+	if raw == "" {
+		return fallback
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 {
+		return fallback
+	}
+	return value
+}
+
+// GetAllPlanets — GET /api/planets?search=&maxDist=&page=&limit=
+// Список опубликованных планет с фильтрацией и пагинацией на бэкенде.
 // Доступно без токена: чтение публичное.
 //
 // @Summary      Список планет
-// @Description  Опубликованные планеты с фильтрами. Работает и без токена: у гостя liked и is_owner равны 0.
+// @Description  Опубликованные планеты с фильтрами и пагинацией. limit ограничен сверху значением 100. Работает и без токена: у гостя liked и is_owner равны 0.
 // @Tags         planets
 // @Produce      json
 // @Param        search  query string false "Поиск по названию (ILIKE)"
 // @Param        maxDist query number false "Максимальное расстояние от Солнца"
-// @Success      200 {array} ds.PlanetSerializer
+// @Param        page    query int    false "Номер страницы (с 1)"
+// @Param        limit   query int    false "Размер страницы (1..100, по умолчанию 12)"
+// @Success      200 {object} ds.PlanetsPage
 // @Failure      500 {string} string ""
 // @Router       /planets [get]
 func (h *Handler) GetAllPlanets(ctx *gin.Context) {
@@ -100,47 +123,295 @@ func (h *Handler) GetAllPlanets(ctx *gin.Context) {
 		}
 	}
 
-	planets, err := h.Repository.GetPlanets(ctx.Query("search"), maxDist, auth.CurrentUserID(ctx))
+	page := positiveQueryInt(ctx, "page", 1)
+	limit := positiveQueryInt(ctx, "limit", defaultPageSize)
+	if limit > maxPageSize {
+		limit = maxPageSize
+	}
+	offset := (page - 1) * limit
+
+	planets, total, err := h.Repository.GetPlanets(
+		ctx.Query("search"),
+		maxDist,
+		auth.CurrentUserID(ctx),
+		limit,
+		offset,
+	)
 	if err != nil {
 		h.fail(ctx, http.StatusInternalServerError)
 		return
 	}
 
-	ctx.JSON(http.StatusOK, planets)
+	ctx.JSON(http.StatusOK, ds.PlanetsPage{
+		Total: total,
+		Page:  page,
+		Limit: limit,
+		Data:  planets,
+	})
 }
 
-// GetFeed — GET /api/planets/feed?id=&next=true
-// Лента опубликованных планет, листание по кругу. Доступно без токена.
+const feedSize = 100
+
+// normalizeSession проверяет, что переданный клиентом идентификатор сессии —
+// корректный UUID, и возвращает его каноническую строку.
+func normalizeSession(raw string) (string, bool) {
+	if raw == "" {
+		return "", false
+	}
+	parsed, err := uuid.Parse(raw)
+	if err != nil {
+		return "", false
+	}
+	return parsed.String(), true
+}
+
+// resolveFeedScope определяет область ленты в Redis. Авторизованный
+// пользователь получает ленту по своему id, гость — по сессии из query;
+// если сессии нет или она некорректна, генерируется новый UUID.
+func (h *Handler) resolveFeedScope(ctx *gin.Context, userID uint) (scope, session string) {
+	normalized, hasSession := normalizeSession(ctx.Query("session"))
+	if userID != 0 {
+		scope = redis.UserFeedScope(userID)
+		if hasSession {
+			session = normalized
+		}
+		return scope, session
+	}
+
+	if !hasSession {
+		normalized = uuid.NewString()
+	}
+	return redis.GuestFeedScope(normalized), normalized
+}
+
+// generateFeed формирует новый набор из feedSize случайных опубликованных
+// планет и сохраняет его в Redis с указанным номером круга.
+func (h *Handler) generateFeed(ctx context.Context, scope string, cycle int) ([]uint, redis.FeedMeta, error) {
+	ids, err := h.Repository.RandomPublishedPlanetIDs(feedSize)
+	if err != nil {
+		return nil, redis.FeedMeta{}, err
+	}
+	if len(ids) == 0 {
+		return nil, redis.FeedMeta{}, repository.ErrNotFound
+	}
+
+	if err := h.Redis.SaveFeed(ctx, scope, ids, cycle); err != nil {
+		return nil, redis.FeedMeta{}, err
+	}
+	return ids, redis.FeedMeta{Position: 1, Cycle: cycle}, nil
+}
+
+// loadFeedCard ищет ближайшую валидную опубликованную карточку, начиная
+// с позиции position, с переходом по кругу внутри текущего набора.
+func (h *Handler) loadFeedCard(ctx context.Context, userID uint, cards []uint, position int) (*ds.PlanetSerializer, int, error) {
+	total := len(cards)
+	if total == 0 {
+		return nil, 0, repository.ErrNotFound
+	}
+
+	for i := 0; i < total; i++ {
+		pos := (position-1+i)%total + 1
+		planet, err := h.Repository.GetPublishedPlanet(cards[pos-1], userID)
+		if err == nil {
+			return planet, pos, nil
+		}
+		if !errors.Is(err, repository.ErrNotFound) {
+			return nil, 0, err
+		}
+	}
+	return nil, 0, repository.ErrNotFound
+}
+
+// GetFeed — GET /api/planets/feed?session=&position=&id=&next=true
+// Лента опубликованных планет хранится в Redis: ZSET из 100 случайных
+// неповторяющихся карточек с порядковыми номерами 1..100. Для гостя лента
+// привязана к UUID-сессии, для авторизованного — к id пользователя.
+// После просмотра 100 карточек формируется новый набор (cycle + 1).
 //
 // @Summary      Лента планет
-// @Description  Одна планета из ленты. Без id — первая; с id и next=true — следующая после id (по кругу).
+// @Description  Одна планета из Redis-ленты. Для гостя сессия выдаётся в ответе и передаётся обратно в query; для авторизованного лента привязана к пользователю. next=true листает вперёд, position задаёт порядковый номер 1..100, после 100-й карточки набор пересоздаётся. id открывает конкретную планету (deep-link с плитки).
 // @Tags         planets
 // @Produce      json
-// @Param        id   query integer false "Идентификатор текущей планеты"
-// @Param        next query boolean false "Взять следующую после id"
-// @Success      200 {object} ds.PlanetSerializer
+// @Param        session  query string  false "UUID сессии гостя из предыдущего ответа"
+// @Param        position query integer false "Порядковый номер карточки (1..100)"
+// @Param        id       query integer false "Открыть конкретную планету по id"
+// @Param        next     query boolean false "Следующая карточка; после 100-й формируется новый набор"
+// @Success      200 {object} ds.FeedResponse
 // @Failure      400 {string} string ""
 // @Failure      404 {string} string ""
+// @Failure      500 {string} string ""
 // @Router       /planets/feed [get]
 func (h *Handler) GetFeed(ctx *gin.Context) {
-	var id *uint
+	userID := auth.CurrentUserID(ctx)
+	scope, session := h.resolveFeedScope(ctx, userID)
+	reqCtx := ctx.Request.Context()
+
+	var requestedID *uint
 	if raw := ctx.Query("id"); raw != "" {
 		parsed, err := strconv.ParseUint(raw, 10, 64)
-		if err != nil {
+		if err != nil || parsed == 0 {
 			h.fail(ctx, http.StatusBadRequest)
 			return
 		}
 		value := uint(parsed)
-		id = &value
+		requestedID = &value
 	}
 
-	planet, err := h.Repository.GetFeed(id, ctx.Query("next") == "true", auth.CurrentUserID(ctx))
+	var requestedPosition *int
+	if raw := ctx.Query("position"); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil || parsed < 1 {
+			h.fail(ctx, http.StatusBadRequest)
+			return
+		}
+		requestedPosition = &parsed
+	}
+
+	next := ctx.Query("next") == "true"
+
+	cards, err := h.Redis.FeedCards(reqCtx, scope)
 	if err != nil {
-		h.fail(ctx, http.StatusNotFound)
+		h.fail(ctx, http.StatusInternalServerError)
+		return
+	}
+	meta, metaErr := h.Redis.GetFeedMeta(reqCtx, scope)
+	if metaErr != nil && !errors.Is(metaErr, redis.ErrFeedNotFound) {
+		h.fail(ctx, http.StatusInternalServerError)
 		return
 	}
 
-	ctx.JSON(http.StatusOK, planet)
+	// Лента ещё не сформирована или истекла — создаём первый набор.
+	if len(cards) == 0 || errors.Is(metaErr, redis.ErrFeedNotFound) {
+		cards, meta, err = h.generateFeed(reqCtx, scope, 1)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				h.fail(ctx, http.StatusNotFound)
+				return
+			}
+			h.fail(ctx, http.StatusInternalServerError)
+			return
+		}
+	}
+
+	position := meta.Position
+	if position < 1 {
+		position = 1
+	}
+	if position > len(cards) {
+		position = len(cards)
+	}
+
+	switch {
+	case requestedID != nil:
+		// Deep-link: планета должна существовать и быть опубликованной.
+		if _, err := h.Repository.GetPublishedPlanet(*requestedID, userID); err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				h.fail(ctx, http.StatusNotFound)
+				return
+			}
+			h.fail(ctx, http.StatusInternalServerError)
+			return
+		}
+
+		if found := indexOfID(cards, *requestedID); found >= 0 {
+			position = found + 1
+			break
+		}
+
+		// Планеты нет в текущем наборе — формируем новый набор, где она первая.
+		randomIDs, err := h.Repository.RandomPublishedPlanetIDs(feedSize)
+		if err != nil {
+			h.fail(ctx, http.StatusInternalServerError)
+			return
+		}
+		newIDs := make([]uint, 0, feedSize)
+		newIDs = append(newIDs, *requestedID)
+		for _, id := range randomIDs {
+			if id == *requestedID {
+				continue
+			}
+			newIDs = append(newIDs, id)
+			if len(newIDs) >= feedSize {
+				break
+			}
+		}
+		cycle := meta.Cycle + 1
+		if err := h.Redis.SaveFeed(reqCtx, scope, newIDs, cycle); err != nil {
+			h.fail(ctx, http.StatusInternalServerError)
+			return
+		}
+		cards = newIDs
+		meta = redis.FeedMeta{Position: 1, Cycle: cycle}
+		position = 1
+
+	case next:
+		if position >= len(cards) {
+			// Все 100 карточек просмотрены — формируем новый набор.
+			cards, meta, err = h.generateFeed(reqCtx, scope, meta.Cycle+1)
+			if err != nil {
+				if errors.Is(err, repository.ErrNotFound) {
+					h.fail(ctx, http.StatusNotFound)
+					return
+				}
+				h.fail(ctx, http.StatusInternalServerError)
+				return
+			}
+			position = 1
+		} else {
+			position++
+		}
+
+	case requestedPosition != nil:
+		position = *requestedPosition
+		if position > len(cards) {
+			position = len(cards)
+		}
+	}
+
+	planet, actualPosition, err := h.loadFeedCard(reqCtx, userID, cards, position)
+	if errors.Is(err, repository.ErrNotFound) {
+		// В наборе не осталось опубликованных карточек — пересобираем ленту.
+		cards, meta, err = h.generateFeed(reqCtx, scope, meta.Cycle+1)
+		if err != nil {
+			if errors.Is(err, repository.ErrNotFound) {
+				h.fail(ctx, http.StatusNotFound)
+				return
+			}
+			h.fail(ctx, http.StatusInternalServerError)
+			return
+		}
+		planet, actualPosition, err = h.loadFeedCard(reqCtx, userID, cards, 1)
+	}
+	if err != nil {
+		if errors.Is(err, repository.ErrNotFound) {
+			h.fail(ctx, http.StatusNotFound)
+			return
+		}
+		h.fail(ctx, http.StatusInternalServerError)
+		return
+	}
+
+	if err := h.Redis.SetFeedPosition(reqCtx, scope, actualPosition); err != nil {
+		h.fail(ctx, http.StatusInternalServerError)
+		return
+	}
+
+	ctx.JSON(http.StatusOK, ds.FeedResponse{
+		Session:  session,
+		Position: actualPosition,
+		Total:    len(cards),
+		Cycle:    meta.Cycle,
+		Planet:   *planet,
+	})
+}
+
+func indexOfID(ids []uint, target uint) int {
+	for i, id := range ids {
+		if id == target {
+			return i
+		}
+	}
+	return -1
 }
 
 // GetDraft — GET /api/planets/draft

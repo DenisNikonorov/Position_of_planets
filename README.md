@@ -1,17 +1,19 @@
-# Лабораторная работа: адаптивность, PWA и развертывание
+# Лабораторная работа: индексы в БД, пагинация и Redis-лента
 
 React + Redux Toolkit (фильтры, авторизация, данные), кодогенерация API из
 swagger, адаптивная вёрстка, PWA (manifest + service worker), развертывание
 статики на GitHub Pages (mock) и HTTPS-реверс-прокси для доступа с телефона
-по локальной сети.
+по локальной сети. В этой лабораторной добавлены индекс БД, серверная
+пагинация каталога и Redis-лента из 100 случайных карточек.
 
 ## Запуск
 
 ```bash
-# 1. Бэкенд (из каталога backend): Postgres/Redis/MinIO через docker compose,
-#    миграция и сервер на :8080 (swagger: http://localhost:8080/swagger/doc.json)
+# 1. Бэкенд (из каталога backend): Postgres/Redis/MinIO через docker compose.
+docker compose up -d
 go run ./cmd/migrate
-go run ./cmd/planets.go
+go run ./cmd/seed -n 100000   # >100000 планет; ~95000 published, батчами по 1000
+go run ./cmd/planets.go       # сервер :8080, swagger: /swagger/doc.json
 
 # 2. Фронтенд (из каталога frontend): dev-сервер на :3000
 npm install
@@ -20,6 +22,39 @@ npm run dev
 # 3. Кодогенерация API-клиента (бэкенд должен быть запущен)
 npm run generate-api
 ```
+
+## Индексы в БД, пагинация и лента
+
+- **Индекс:** `idx_planets_status_distance ON planets(status, distance_from_sun)`
+  создаётся в `cmd/migrate`; SQL включения/отключения —
+  `backend/db/indexes_up.sql`, `backend/db/indexes_down.sql`.
+- **Данные:** `cmd/seed` заполняет `planets` >100000 строками (по умолчанию
+  100000 новых, батч 1000, статусы и даты случайные), затем `ANALYZE planets`.
+- **Пагинация:** `GET /api/planets?page=&limit=&maxDist=&search=` возвращает
+  `{total, page, limit, data}`; `page` с 1, `limit` по умолчанию 12, максимум
+  100. Фильтр `maxDist` идёт по индексированному `distance_from_sun`, поиск —
+  `ILIKE` по названию.
+- **Лента:** `GET /api/planets/feed?session=&position=&next=true&id=` возвращает
+  `{session, position, total, cycle, planet}`. Набор из 100 уникальных
+  опубликованных планет хранится в Redis: ZSET
+  `planets.feed.guest.<uuid>` или `planets.feed.user.<id>` (score — порядковый
+  номер `1..100`), метаданные — HASH `.meta` (`position`, `cycle`, `created_at`),
+  TTL 24 часа. Гость получает `session` UUID в ответе и передаёт его обратно;
+  авторизованный привязан к `user.<id>`. После 100-й карточки создаётся новый
+  набор (`cycle + 1`). Deep-link `id` с плитки открывает планету в текущем
+  наборе или пересоздаёт набор с ней на позиции 1. При удалённых карточках
+  выбирается ближайшая валидная.
+- **Демонстрация индекса:** выполнить
+  `EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM planets WHERE status='published'
+  AND distance_from_sun <= 1 ORDER BY distance_from_sun, id LIMIT 12;`
+  (Index Scan using `idx_planets_status_distance`) и
+  `SELECT count(*) ...` (Index Only Scan) с индексом и после
+  `psql ... -f db/indexes_down.sql`, сравнить время/план (Seq Scan).
+- **Фронтенд:** в Redux хранятся `currentPage`, `totalPages`, `total`, `limit`,
+  `feedPosition`, `feedTotal`, `feedCycle`; UUID гостевой сессии — в
+  `localStorage['feed_session']`. На плитке — компонент `PlanetsPagination`,
+  в ленте — переходы `next=true` и `position=current-1`, счётчик
+  «№ позиция из 100 · цикл». Mock-режим поддерживает пагинацию и позиции ленты.
 
 Lint и сборка: `npm run lint`, `npm run build` (проверка типов + сборка).
 
@@ -139,7 +174,10 @@ Redux DevTools включены по умолчанию.
 | --- | --- |
 | `maxDist` | значение слайдера фильтра (хранится в Redux) |
 | `appliedMaxDist` | применённый фильтр; `null` — показать все планеты |
-| `planets`, `feed`, `draft` | список, текущая планета ленты, черновик |
+| `currentPage`, `totalPages`, `total`, `limit` | серверная пагинация плитки |
+| `feed` | текущая планета ленты |
+| `feedPosition`, `feedTotal`, `feedCycle` | позиция `1..total`, размер набора и номер круга |
+| `planets`, `draft` | список текущей страницы, черновик |
 | `loading` | во время запросов включает анимацию `.page-loading` |
 | `error` | текст ошибки |
 
@@ -159,17 +197,18 @@ Thunks (`createAsyncThunk`, вызывают сгенерированный `src
   `Bearer` во все запросы, включая публичные list/feed — по ним бэкенд считает
   `liked`/`is_owner`);
 - `POST /api/users/deauth` → localStorage очищается, `logout`, **сброс фильтра**
-  и обновление списка/ленты уже как гость.
+  и обращение к ленте уже как гость (новая гостевая сессия, если её нет).
 
 После F5 Redux сбрасывается в состояние гостя, а JWT остаётся в localStorage
-(Application → Local Storage).
+(Application → Local Storage). UUID гостевой сессии ленты хранится отдельно в
+`localStorage['feed_session']` (`src/lib/feedSession.ts`).
 
 ## Страницы
 
 | Маршрут | Страница | Описание |
 | --- | --- | --- |
-| `/` | Лента | `GET /api/planets/feed?id=&next=true`, лайк (`liked` 0/1), клавиши ↑/↓, видео с fallback на дефолтное |
-| `/tile` | Плитка | фильтр «Макс. расстояние» из Redux → `GET /api/planets?maxDist=`; карточка: реальное фото → видео → дефолт; лайк; «Удалить» при `is_owner=1` |
+| `/` | Лента | `GET /api/planets/feed?session=&position=&next=true&id=`, лайк (`liked` 0/1), клавиши ↑/↓ (назад — `position-1`, вперёд — `next=true`), счётчик «№ позиция из 100 · цикл», видео с fallback на дефолтное |
+| `/tile` | Плитка | фильтр «Макс. расстояние» и пагинация → `GET /api/planets?maxDist=&page=&limit=`; карточка: реальное фото → видео → дефолт; лайк; «Удалить» при `is_owner=1` |
 | `/add` | Добавление | шаг 1 — dropzone + название (`POST /api/planets`, черновик); шаг 2 — описание/расстояние/дата (`PUT /api/planets/:id`); только авторизованному |
 | `/login` | Вход | логин + пароль, токен в localStorage |
 
@@ -194,6 +233,7 @@ frontend/
     │   ├── Api.ts              # сгенерированный клиент (swagger-typescript-api, axios)
     │   └── index.ts            # instance: baseURL "/api" + Bearer-интерцептор
     ├── lib/token.ts            # localStorage jwt: get/set/clear
+    ├── lib/feedSession.ts      # localStorage UUID гостевой сессии ленты
     ├── store/
     │   ├── index.ts            # configureStore (devtools включены)
     │   ├── planetsSlice.ts     # фильтр + данные + thunks + mock
@@ -201,7 +241,7 @@ frontend/
     ├── modules/
     │   ├── planets.ts          # Planet, выбор медиа (пути от BASE_URL)
     │   └── planetsMock.ts      # mock для Pages/гостя
-    ├── components/             # PlanetsNavbar/Card/Filter/Loading
+    ├── components/             # PlanetsNavbar/Card/Filter/Loading/Pagination
     └── pages/                  # Feed/Tile/Add/Login
 ```
 

@@ -66,6 +66,26 @@ type UserSerializer struct {
 	Login string `json:"login"`
 }
 
+// PlanetsPage — страница списка планет для GET /api/planets.
+// total нужен фронтенду, чтобы посчитать число страниц.
+type PlanetsPage struct {
+	Total int64              `json:"total"`
+	Page  int                `json:"page"`
+	Limit int                `json:"limit"`
+	Data  []PlanetSerializer `json:"data"`
+}
+
+// FeedResponse — ответ GET /api/planets/feed.
+// position — порядковый номер карточки в текущем наборе (1..total),
+// cycle — номер круга: после просмотра total карточек набор пересоздаётся.
+type FeedResponse struct {
+	Session  string           `json:"session"`
+	Position int              `json:"position"`
+	Total    int              `json:"total"`
+	Cycle    int              `json:"cycle"`
+	Planet   PlanetSerializer `json:"planet"`
+}
+
 // CreatePlanetRequest — тело POST /api/planets (этап 1).
 // multipart-форма: обязательное имя плюс файлы под ключами
 // image_url и url_video. Остальные поля заполняются вторым этапом, в PUT,

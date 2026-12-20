@@ -24,4 +24,11 @@ func main() {
 	); err != nil {
 		panic("cant migrate db")
 	}
+
+	// Индекс под фильтр списка планет: status = 'published' AND distance_from_sun <= maxDist.
+	// Для демонстрации ускорения его можно удалить (db/indexes_down.sql) и создать заново
+	// (db/indexes_up.sql или повторный запуск миграции).
+	if err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_planets_status_distance ON planets (status, distance_from_sun)`).Error; err != nil {
+		panic("cant create planets index")
+	}
 }
